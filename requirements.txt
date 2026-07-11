@@ -22,5 +22,11 @@ websocket-client>=1.6
 pyotp>=2.9
 requests>=2.31
 
+# --- Phone dashboard (optional; only if running phone_dashboard.py) ---
+# Comment these out if you don't need the phone browser dashboard --
+# alpha_decay_lite.py itself does not import fastapi/uvicorn.
+fastapi>=0.109
+uvicorn[standard]>=0.27
+
 # --- Optional (uncomment when/if TimescaleDB logging is added) ---
 # psycopg[binary]>=3.1
