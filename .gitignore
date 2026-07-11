@@ -1,0 +1,51 @@
+# Secrets -- NEVER commit
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Logs
+*.log
+logs/
+
+# ZMQ UNIX-domain socket files (created at runtime; not artifacts to commit)
+*.sock
+/tmp/alpha_decay_*.sock
+
+# Redis dump files (if you run Redis locally)
+dump.rdb
+appendonly.aof
+appendonlydir/
+
+# SQLite files from tick_store (if run in-repo during dev)
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Local mute-flag file
+/tmp/alpha_decay_mute

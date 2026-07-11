@@ -1,0 +1,13 @@
+# tick_store service -- standalone, minimal deps for a single-core VPS.
+#
+# Uses stdlib sqlite3 (no aiosqlite / psycopg / etc.) and asyncio.to_thread
+# for I/O offload.  Optional pyzmq for the ZMQ tap ingestion path.
+
+fastapi>=0.109
+uvicorn[standard]>=0.27
+pydantic>=2.5
+python-dotenv>=1.0
+
+# Optional -- only needed if TICK_STORE_ZMQ_TAP_ENDPOINT is set.
+# Comment out if you're only using the HTTP /ingest path.
+pyzmq>=25.0

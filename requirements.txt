@@ -1,0 +1,26 @@
+# Alpha-Decay Lite -- pinned runtime deps
+#
+# The Angel SmartApi upstream setup.py is INCOMPLETE (does not declare
+# all of its own runtime deps), so we list the transitive deps
+# explicitly here rather than trusting `pip install smartapi-python`
+# alone to pull them.
+#
+# Version pins are floors (>=) rather than exact-equal so a security
+# patch in a minor release is auto-picked up.  If a specific transitive
+# breaks, downgrade here first.
+
+# --- Core alerting-engine deps ---
+pyzmq>=25.0
+redis>=5.0
+python-dotenv>=1.0
+python-telegram-bot>=21.0
+
+# --- Angel SmartAPI SDK + explicit transitives ---
+smartapi-python>=1.4
+logzero>=1.7
+websocket-client>=1.6
+pyotp>=2.9
+requests>=2.31
+
+# --- Optional (uncomment when/if TimescaleDB logging is added) ---
+# psycopg[binary]>=3.1
