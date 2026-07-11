@@ -59,9 +59,21 @@ import multiprocessing
 import signal
 import threading
 import traceback
-import uuid
 from collections import deque
 from html import escape as escape_html
+
+# Position lifecycle module.  Single source of truth for all
+# position-related Redis keys, cooldowns, and TTLs (see position_tracker.py).
+# phone_dashboard.py also imports from here so both surfaces stay
+# consistent.  uuid handling now lives inside PositionTracker.
+from position_tracker import (
+    PositionTracker,
+    COOLDOWN_SECONDS_BY_MODE,
+    TRACKED_POSITION_TTL_SECONDS,
+    PENDING_ALERT_TTL_SECONDS,
+    EXIT_ALERT_SCORE_THRESHOLD,
+    EXIT_ALERT_COOLDOWN_SECONDS,
+)
 
 # --------------------------------------------------------------------------
 # Optional dotenv (production usually uses systemd Environment= directives;
@@ -80,11 +92,11 @@ except ImportError:
 
 SPREAD_RATIO_MAX = 0.0015                        # 0.15% cap
 EMA_TIME_CONSTANT_SECONDS = 1.0                  # tau for calculator #9
-COOLDOWN_SECONDS_BY_MODE = {
-    "MOMENTUM": 300,
-    "MEAN_REVERSION": 45,
-    "GAP_FADE": 180,
-}
+# Position-related constants (COOLDOWN_SECONDS_BY_MODE,
+# TRACKED_POSITION_TTL_SECONDS, PENDING_ALERT_TTL_SECONDS,
+# EXIT_ALERT_SCORE_THRESHOLD, EXIT_ALERT_COOLDOWN_SECONDS) are imported
+# from position_tracker.py at the top of this file to keep a single
+# source of truth shared with phone_dashboard.py.
 ZMQ_HIGH_WATER_MARK = 10000
 LATENCY_WARNING_MS = 100
 MUTE_STATUS_CACHE_SECONDS = 1.0
@@ -98,10 +110,6 @@ EXIT_CODE_FATAL_CONFIG = 3                       # launcher does NOT retry
 PROCESS_HEARTBEAT_TTL_SECONDS = 3
 DATA_FLOW_HEARTBEAT_TTL_SECONDS = 5
 HEARTBEAT_WRITE_INTERVAL_SECONDS = 1
-EXIT_ALERT_SCORE_THRESHOLD = 2.0
-EXIT_ALERT_COOLDOWN_SECONDS = 300
-TRACKED_POSITION_TTL_SECONDS = 6 * 3600
-PENDING_ALERT_TTL_SECONDS = 24 * 3600
 MAX_RESTARTS_ALLOWED_PER_WINDOW = 6
 RESTART_COUNTING_WINDOW_SECONDS = 3600
 
@@ -1634,105 +1642,34 @@ def format_exit_alert_html(symbol, mode, direction, position_record, current_exi
 
 
 # --------------------------------------------------------------------------
-# Load tracked positions from Redis on startup so a Process C restart
-# does not lose in-memory awareness of positions the user has ACK'd.
-# --------------------------------------------------------------------------
-async def load_tracked_positions_from_redis(redis_client_async):
-    tracked_positions = {}
-    try:
-        async for key in redis_client_async.scan_iter(match="alpha:pos:*", count=200):
-            raw = await redis_client_async.get(key)
-            if not raw:
-                continue
-            try:
-                record = json.loads(raw)
-                position_symbol = record.get("symbol")
-                position_mode = record.get("mode")
-                if position_symbol and position_mode:
-                    tracked_positions[(position_symbol, position_mode)] = record
-            except (json.JSONDecodeError, KeyError) as parse_error:
-                log_line("C", f"skipping malformed position {key}: {parse_error}")
-    except Exception as scan_error:
-        log_line("C", f"tracked position load failed: {scan_error}; starting empty")
-    return tracked_positions
-
-
-# --------------------------------------------------------------------------
-# Entry-alert generation.  Guards against duplicate entry when a
-# position is still tracked (spec section 8: "position held longer than
-# its own cooldown window").
+# Entry-alert generation.  All the position/cooldown logic lives inside
+# PositionTracker; this function only handles the Telegram-side send
+# (which is not part of position state).
 # --------------------------------------------------------------------------
 async def maybe_send_entry_alert(
     symbol,
     mode,
     direction,
     score_message,
-    redis_client_async,
+    position_tracker,
     telegram_bot,
     telegram_chat_id,
     is_telegram_available,
-    tracked_positions,
 ):
     """
-    Returns True if an entry alert was actually sent, False otherwise.
+    Returns True if an entry alert was actually sent, False if blocked
+    by an already-tracked position or an active cooldown.  Position
+    lifecycle bookkeeping (cooldown, pending record, in-memory cache)
+    happens inside PositionTracker.try_create_pending_alert; only the
+    Telegram send happens here.
     """
-    # Guard 1: in-memory tracked position for this (symbol, mode).
-    # The entry-cooldown check alone is time-based and has NO awareness
-    # of whether a position is still open; a position held past its
-    # cooldown would otherwise get a duplicate unsolicited entry alert
-    # on the next qualifying tick.
-    if (symbol, mode) in tracked_positions:
-        return False
+    pending_record = await position_tracker.try_create_pending_alert(
+        symbol, mode, direction, score_message
+    )
+    if pending_record is None:
+        return False    # blocked by tracked-position guard or cooldown
 
-    # Belt-and-braces: also check Redis (in case in-memory dict got
-    # out of sync with Redis, e.g. across a Process C restart before
-    # scan_iter finished).
-    try:
-        if await redis_client_async.exists(f"alpha:pos:{symbol}:{mode}"):
-            return False
-    except Exception as exists_check_error:
-        log_line("C", f"pos-exists check failed for {symbol}:{mode}: {exists_check_error}")
-        return False
-
-    # Guard 2: per-(symbol, mode) entry cooldown via SET NX EX.  Redis
-    # itself handles the atomic "set if not exists" check.
-    cooldown_seconds = COOLDOWN_SECONDS_BY_MODE.get(mode, 300)
-    cooldown_key = f"alpha:cd:{symbol}:{mode}"
-    try:
-        was_set = await redis_client_async.set(
-            cooldown_key, str(time.time()), nx=True, ex=cooldown_seconds
-        )
-    except Exception as cooldown_set_error:
-        log_line("C", f"cooldown set failed for {symbol}:{mode}: {cooldown_set_error}")
-        return False
-    if not was_set:
-        return False    # cooldown still active
-
-    # Build pending record.
-    alert_uuid = uuid.uuid4().hex[:12]
-    pending_record = {
-        "uuid": alert_uuid,
-        "symbol": symbol,
-        "mode": mode,
-        "direction": direction,
-        "entry_price": float(score_message.get("last_traded_price", 0.0)),
-        "entry_score": float(score_message.get("score", 0.0)),
-        "entry_peak": float(score_message.get("peak", 0.0)),
-        "entry_rvol": float(score_message.get("rvol", 0.0)),
-        "entry_gap_unrestricted": float(score_message.get("gap_unrestricted", 0.0)),
-        "timestamp": time.time(),
-    }
-
-    try:
-        await redis_client_async.setex(
-            f"alpha:pending:{alert_uuid}",
-            PENDING_ALERT_TTL_SECONDS,
-            json.dumps(pending_record),
-        )
-    except Exception as pending_store_error:
-        log_line("C", f"pending record store failed for {alert_uuid}: {pending_store_error}")
-        return False
-
+    alert_uuid = pending_record["uuid"]
     alert_text = format_entry_alert_html(pending_record)
 
     if is_telegram_available and telegram_bot is not None:
@@ -1742,11 +1679,11 @@ async def maybe_send_entry_alert(
                 InlineKeyboardButton("ACK", callback_data=f"A|{alert_uuid}"),
                 InlineKeyboardButton("SKIP", callback_data=f"S|{alert_uuid}"),
             ]])
-            # Wrap in try/except -- a Telegram outage MUST NOT crash or
-            # block Process C.  We already committed the pending record
-            # + cooldown; if the send fails the alert is effectively
-            # dropped but state remains consistent (next qualifying tick
-            # after the cooldown will retry).
+            # Wrap in try/except -- a Telegram outage MUST NOT crash
+            # or block Process C.  Pending record + cooldown are
+            # already committed via the tracker; if the send fails,
+            # the alert is effectively dropped but state remains
+            # consistent (next qualifying tick after cooldown retries).
             await telegram_bot.send_message(
                 chat_id=telegram_chat_id,
                 text=alert_text,
@@ -1756,88 +1693,61 @@ async def maybe_send_entry_alert(
         except Exception as telegram_send_error:
             log_line(
                 "C",
-                f"telegram entry-alert send failed for {symbol}:{mode}: {telegram_send_error}",
+                f"telegram entry-alert send failed for {symbol}:{mode}: "
+                f"{telegram_send_error}",
             )
     else:
-        # Stub-print fallback.
+        # Stub-print fallback -- also picked up by the phone dashboard
+        # (which reads pending records directly from Redis).
         print(f"[TG STUB ENTRY] {alert_text}", flush=True)
     return True
 
 
 # --------------------------------------------------------------------------
-# Exit-alert evaluation.  Direction- AND mode-aware (see spec §8).
+# Exit-alert evaluation.  All exit-metric + direction + cooldown logic
+# is inside PositionTracker.evaluate_exits_for_symbol; this function
+# only handles the Telegram-side send for whichever positions the
+# tracker reports actionable.
 # --------------------------------------------------------------------------
 async def check_exit_conditions_for_symbol(
     symbol,
     score_message,
-    tracked_positions,
-    redis_client_async,
+    position_tracker,
     telegram_bot,
     telegram_chat_id,
     is_telegram_available,
 ):
     """
-    Returns the number of exit alerts fired (0 or 1 per mode-per-symbol).
+    Returns the number of exit alerts fired (0 or more).
     """
+    actionable_exits = await position_tracker.evaluate_exits_for_symbol(
+        symbol, score_message
+    )
     exits_fired = 0
-    # Snapshot the items we care about; button handlers may mutate the
-    # dict concurrently on ACK/DONE.
-    for (position_symbol, position_mode), position_record in list(tracked_positions.items()):
-        if position_symbol != symbol:
-            continue
-
-        # Choose exit metric per mode.  MUST use gap_unrestricted for
-        # GAP_FADE (see calc #7 rationale: gated value returns 0.0 at
-        # 9:30 unconditionally, which would false-exit every open
-        # GAP_FADE position at exactly 9:30:00 daily).
-        if position_mode == "GAP_FADE":
-            current_exit_metric = float(score_message.get("gap_unrestricted", 0.0))
-        else:
-            current_exit_metric = float(score_message.get("score", 0.0))
-
-        direction = position_record.get("direction", "LONG")
-        # Direction-aware: LONG exits when metric decays down through
-        # +threshold; SHORT exits when metric rises up through -threshold.
-        # A plain abs(metric) <= threshold check would miss "reversed
-        # hard against the entry direction" -- e.g. LONG entry at +8.5
-        # reversing to -6.0 has abs(-6.0)=6.0 which is not <= 2.0, so a
-        # naive check never fires despite a strong adverse move.
-        if direction == "LONG":
-            should_exit = current_exit_metric <= EXIT_ALERT_SCORE_THRESHOLD
-        else:
-            should_exit = current_exit_metric >= -EXIT_ALERT_SCORE_THRESHOLD
-
-        if not should_exit:
-            continue
-
-        # Exit-cooldown gate (per (symbol, mode)).  Prevents re-firing
-        # every tick while the metric stays inside the exit band.
-        exit_cooldown_key = f"alpha:exitcd:{symbol}:{position_mode}"
-        try:
-            was_set = await redis_client_async.set(
-                exit_cooldown_key,
-                str(time.time()),
-                nx=True,
-                ex=EXIT_ALERT_COOLDOWN_SECONDS,
-            )
-        except Exception as exit_cooldown_error:
-            log_line(
-                "C",
-                f"exit cooldown set failed for {symbol}:{position_mode}: {exit_cooldown_error}",
-            )
-            continue
-        if not was_set:
-            continue
+    for exit_info in actionable_exits:
+        position_mode = exit_info["mode"]
+        direction = exit_info["direction"]
+        position_record = exit_info["record"]
+        current_exit_metric = exit_info["current_metric"]
 
         exit_alert_text = format_exit_alert_html(
-            symbol, position_mode, direction, position_record, current_exit_metric, score_message
+            symbol,
+            position_mode,
+            direction,
+            position_record,
+            current_exit_metric,
+            score_message,
         )
         if is_telegram_available and telegram_bot is not None:
             try:
                 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
                 reply_markup = InlineKeyboardMarkup([[
-                    InlineKeyboardButton("DONE", callback_data=f"D|{symbol}|{position_mode}"),
-                    InlineKeyboardButton("HOLD MORE", callback_data=f"H|{symbol}|{position_mode}"),
+                    InlineKeyboardButton(
+                        "DONE", callback_data=f"D|{symbol}|{position_mode}"
+                    ),
+                    InlineKeyboardButton(
+                        "HOLD MORE", callback_data=f"H|{symbol}|{position_mode}"
+                    ),
                 ]])
                 await telegram_bot.send_message(
                     chat_id=telegram_chat_id,
@@ -1848,7 +1758,8 @@ async def check_exit_conditions_for_symbol(
             except Exception as telegram_send_error:
                 log_line(
                     "C",
-                    f"telegram exit-alert send failed for {symbol}:{position_mode}: {telegram_send_error}",
+                    f"telegram exit-alert send failed for "
+                    f"{symbol}:{position_mode}: {telegram_send_error}",
                 )
         else:
             print(f"[TG STUB EXIT] {exit_alert_text}", flush=True)
@@ -1857,7 +1768,9 @@ async def check_exit_conditions_for_symbol(
 
 
 # --------------------------------------------------------------------------
-# Telegram callback-query (button-press) handling.
+# Telegram callback-query (button-press) handling.  All state mutation
+# goes through PositionTracker; this layer is just Telegram-message
+# editing + friendly response text.
 # --------------------------------------------------------------------------
 async def _edit_message_after_button(query, appended_html_snippet):
     """
@@ -1876,121 +1789,14 @@ async def _edit_message_after_button(query, appended_html_snippet):
         log_line("C", f"edit_message_text failed: {edit_error}")
 
 
-async def _handle_entry_ack(query, alert_uuid, redis_client_async, tracked_positions):
-    pending_key = f"alpha:pending:{alert_uuid}"
-    try:
-        pending_raw = await redis_client_async.get(pending_key)
-    except Exception as get_error:
-        log_line("C", f"ACK: redis get failed for {pending_key}: {get_error}")
-        await query.answer("Redis error")
-        return
-    if not pending_raw:
-        await query.answer("Alert expired or already handled")
-        return
-    try:
-        pending_record = json.loads(pending_raw)
-    except json.JSONDecodeError:
-        await query.answer("Malformed pending record")
-        return
-
-    symbol = pending_record["symbol"]
-    mode = pending_record["mode"]
-    position_key = f"alpha:pos:{symbol}:{mode}"
-    try:
-        await redis_client_async.setex(
-            position_key, TRACKED_POSITION_TTL_SECONDS, json.dumps(pending_record)
-        )
-        await redis_client_async.delete(pending_key)
-    except Exception as write_error:
-        log_line("C", f"ACK: redis write failed: {write_error}")
-        await query.answer("Redis error")
-        return
-
-    tracked_positions[(symbol, mode)] = pending_record
-    await query.answer("ACK'd -- position tracked")
-    await _edit_message_after_button(query, "<b>ACK'd -- position tracked</b>")
-
-
-async def _handle_entry_skip(query, alert_uuid, redis_client_async):
-    pending_key = f"alpha:pending:{alert_uuid}"
-    try:
-        pending_raw = await redis_client_async.get(pending_key)
-    except Exception as get_error:
-        log_line("C", f"SKIP: redis get failed: {get_error}")
-        await query.answer("Redis error")
-        return
-    if not pending_raw:
-        await query.answer("Alert expired or already handled")
-        return
-    try:
-        await redis_client_async.delete(pending_key)
-        # Log to daily skip list for backtesting (30-day retention).
-        today_ist = time.strftime("%Y%m%d", time.localtime())
-        skip_list_key = f"alpha:skip:{today_ist}"
-        await redis_client_async.rpush(skip_list_key, pending_raw)
-        await redis_client_async.expire(skip_list_key, 30 * 86400)
-    except Exception as write_error:
-        log_line("C", f"SKIP: redis write failed: {write_error}")
-        await query.answer("Redis error")
-        return
-
-    await query.answer("Skipped")
-    await _edit_message_after_button(query, "<b>Skipped</b>")
-
-
-async def _handle_exit_done(query, symbol, mode, redis_client_async, tracked_positions):
-    position_key = f"alpha:pos:{symbol}:{mode}"
-    exit_cooldown_key = f"alpha:exitcd:{symbol}:{mode}"
-    entry_cooldown_key = f"alpha:cd:{symbol}:{mode}"
-
-    try:
-        await redis_client_async.delete(position_key)
-        # Re-arm a FRESH entry cooldown for (symbol, mode).  Without this,
-        # if the user closes a position after its original cooldown has
-        # already naturally expired, the very next qualifying tick would
-        # fire an immediate duplicate entry alert for the trade the user
-        # just closed.
-        cooldown_seconds = COOLDOWN_SECONDS_BY_MODE.get(mode, 300)
-        await redis_client_async.setex(
-            entry_cooldown_key, cooldown_seconds, str(time.time())
-        )
-        await redis_client_async.delete(exit_cooldown_key)
-    except Exception as write_error:
-        log_line("C", f"DONE: redis write failed: {write_error}")
-        await query.answer("Redis error")
-        return
-
-    tracked_positions.pop((symbol, mode), None)
-    await query.answer("Marked DONE")
-    await _edit_message_after_button(query, "<b>DONE -- position closed</b>")
-
-
-async def _handle_exit_hold_more(query, symbol, mode, redis_client_async):
+async def dispatch_button_press(update, _context, position_tracker):
     """
-    Doubles the current exit-cooldown TTL.  If none is currently
-    active (e.g. user clicks the button hours after the original exit
-    alert), start a fresh 2x-default cooldown.
+    Callback data format:
+      A|{alert_uuid}       -- entry ACK
+      S|{alert_uuid}       -- entry SKIP
+      D|{symbol}|{mode}    -- exit DONE
+      H|{symbol}|{mode}    -- exit HOLD MORE
     """
-    exit_cooldown_key = f"alpha:exitcd:{symbol}:{mode}"
-    try:
-        current_ttl = await redis_client_async.ttl(exit_cooldown_key)
-        if current_ttl is None or current_ttl <= 0:
-            new_ttl_seconds = EXIT_ALERT_COOLDOWN_SECONDS * 2
-        else:
-            new_ttl_seconds = current_ttl * 2
-        await redis_client_async.setex(exit_cooldown_key, new_ttl_seconds, str(time.time()))
-    except Exception as write_error:
-        log_line("C", f"HOLD_MORE: redis write failed: {write_error}")
-        await query.answer("Redis error")
-        return
-
-    await query.answer(f"Exit cooldown extended (+{new_ttl_seconds}s)")
-    await _edit_message_after_button(
-        query, f"<b>HOLD MORE (+{new_ttl_seconds}s)</b>"
-    )
-
-
-async def dispatch_button_press(update, _context, redis_client_async, tracked_positions):
     callback_query = update.callback_query
     if callback_query is None or not callback_query.data:
         return
@@ -2000,17 +1806,47 @@ async def dispatch_button_press(update, _context, redis_client_async, tracked_po
     action = parts[0]
     try:
         if action == "A" and len(parts) == 2:
-            await _handle_entry_ack(callback_query, parts[1], redis_client_async, tracked_positions)
+            record = await position_tracker.ack_pending(parts[1])
+            if record is None:
+                await callback_query.answer("Alert expired or already handled")
+            else:
+                await callback_query.answer("ACK'd -- position tracked")
+                await _edit_message_after_button(
+                    callback_query, "<b>ACK'd -- position tracked</b>"
+                )
         elif action == "S" and len(parts) == 2:
-            await _handle_entry_skip(callback_query, parts[1], redis_client_async)
+            record = await position_tracker.skip_pending(parts[1])
+            if record is None:
+                await callback_query.answer("Alert expired or already handled")
+            else:
+                await callback_query.answer("Skipped")
+                await _edit_message_after_button(callback_query, "<b>Skipped</b>")
         elif action == "D" and len(parts) == 3:
-            await _handle_exit_done(
-                callback_query, parts[1], parts[2], redis_client_async, tracked_positions
+            symbol_arg, mode_arg = parts[1], parts[2]
+            success = await position_tracker.mark_position_closed(
+                symbol_arg, mode_arg
             )
+            if success:
+                await callback_query.answer("Marked DONE")
+                await _edit_message_after_button(
+                    callback_query, "<b>DONE -- position closed</b>"
+                )
+            else:
+                await callback_query.answer("Redis error")
         elif action == "H" and len(parts) == 3:
-            await _handle_exit_hold_more(
-                callback_query, parts[1], parts[2], redis_client_async
+            symbol_arg, mode_arg = parts[1], parts[2]
+            new_ttl = await position_tracker.double_exit_cooldown(
+                symbol_arg, mode_arg
             )
+            if new_ttl > 0:
+                await callback_query.answer(
+                    f"Exit cooldown extended (+{new_ttl}s)"
+                )
+                await _edit_message_after_button(
+                    callback_query, f"<b>HOLD MORE (+{new_ttl}s)</b>"
+                )
+            else:
+                await callback_query.answer("Redis error")
         else:
             try:
                 await callback_query.answer("Unknown action")
@@ -2103,8 +1939,9 @@ async def process_c_broadcaster_async_main():
         log_line("C", f"FATAL config: Redis async unreachable at {REDIS_URL}: {redis_error}")
         os._exit(EXIT_CODE_FATAL_CONFIG)
 
-    tracked_positions = await load_tracked_positions_from_redis(redis_client_async)
-    log_line("C", f"loaded {len(tracked_positions)} tracked positions from Redis")
+    position_tracker = PositionTracker(redis_client_async)
+    loaded_count = await position_tracker.load_from_redis()
+    log_line("C", f"loaded {loaded_count} tracked positions from Redis")
 
     suppression_evaluator = AsyncSuppressionEvaluator(redis_client_async, MUTE_FILE)
 
@@ -2115,7 +1952,7 @@ async def process_c_broadcaster_async_main():
         application = Application.builder().token(TELEGRAM_TOKEN).build()
 
         async def button_handler_wrapper(update, context):
-            await dispatch_button_press(update, context, redis_client_async, tracked_positions)
+            await dispatch_button_press(update, context, position_tracker)
 
         application.add_handler(CallbackQueryHandler(button_handler_wrapper))
         try:
@@ -2247,11 +2084,10 @@ async def process_c_broadcaster_async_main():
                     mode,
                     direction,
                     score_message,
-                    redis_client_async,
+                    position_tracker,
                     telegram_bot,
                     TELEGRAM_CHAT_ID,
                     is_telegram_available,
-                    tracked_positions,
                 )
                 if did_send:
                     stats["alerts_sent"] += 1
@@ -2260,8 +2096,7 @@ async def process_c_broadcaster_async_main():
             exits_fired = await check_exit_conditions_for_symbol(
                 symbol,
                 score_message,
-                tracked_positions,
-                redis_client_async,
+                position_tracker,
                 telegram_bot,
                 TELEGRAM_CHAT_ID,
                 is_telegram_available,
